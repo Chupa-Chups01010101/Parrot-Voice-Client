@@ -7,3 +7,4 @@ pillow
 requests
 websocket-client
 sounddevice
+av

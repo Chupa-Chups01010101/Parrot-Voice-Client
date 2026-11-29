@@ -1,7 +1,9 @@
 import io
 import json
+import logging
 import os
 import re
+import sys
 import threading
 import time
 import tkinter as tk
@@ -26,12 +28,40 @@ try:
 except ImportError:
     HAS_PYAV = False
 
-CONFIG_FILE = "parrot_config.json"
+CONFIG_DIR = os.path.join(
+    os.environ.get("APPDATA") or os.path.expanduser("~"), "ParrotVoice"
+)
+CONFIG_FILE = os.path.join(CONFIG_DIR, "parrot_config.json")
+LOG_FILE = os.path.join(CONFIG_DIR, "parrot.log")
+LEGACY_CONFIG_FILE = "parrot_config.json"  # старе розташування — поруч зі скриптом
+
+log = logging.getLogger("parrot")
+
+
+def setup_logging() -> None:
+    """Пише лог у файл, бо під pythonw та PyInstaller --windowed sys.stdout відсутній."""
+    handlers: list[logging.Handler] = []
+    try:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        handlers.append(logging.FileHandler(LOG_FILE, encoding="utf-8"))
+    except OSError:
+        pass
+    if sys.stderr is not None:
+        handlers.append(logging.StreamHandler(sys.stderr))
+    if not handlers:
+        handlers.append(logging.NullHandler())
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        handlers=handlers,
+        force=True,
+    )
+
 
 DEFAULT_CONFIG = {
     "server_url": "http://127.0.0.1:8765",
     "username": "YourDiscordNick",
-    "record_hotkey": "pause",      # Клавіша старт/стоп за замовчуванням (pause, f9, f10 тощо)
+    "record_hotkey": "f9",         # Клавіша старт/стоп за замовчуванням (f9, pause, f10 тощо)
     "cancel_hotkey": "esc",        # Скасування/перезапис під час активного запису
     "auto_play_chat": True,
     "ignore_own_messages": True,
@@ -39,18 +69,35 @@ DEFAULT_CONFIG = {
 
 
 def load_config() -> dict:
-    if os.path.exists(CONFIG_FILE):
-        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            if "author_name" in data and "username" not in data:
-                data["username"] = data["author_name"]
-            return {**DEFAULT_CONFIG, **data}
+    for path in (CONFIG_FILE, LEGACY_CONFIG_FILE):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            log.exception("Не вдалося прочитати конфіг %s", path)
+            continue
+        if not isinstance(data, dict):
+            log.warning("Конфіг %s має некоректний формат", path)
+            continue
+        if "author_name" in data and "username" not in data:
+            data["username"] = data["author_name"]
+        return {**DEFAULT_CONFIG, **data}
     return DEFAULT_CONFIG.copy()
 
 
-def save_config(cfg: dict) -> None:
-    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, indent=2, ensure_ascii=False)
+def save_config(cfg: dict) -> bool:
+    try:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        tmp_path = CONFIG_FILE + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=2, ensure_ascii=False)
+        os.replace(tmp_path, CONFIG_FILE)
+        return True
+    except OSError:
+        log.exception("Не вдалося зберегти конфіг %s", CONFIG_FILE)
+        return False
 
 
 def encode_compressed_audio(audio_np: np.ndarray, sample_rate: int) -> tuple[bytes, str, str]:
@@ -78,8 +125,11 @@ def encode_compressed_audio(audio_np: np.ndarray, sample_rate: int) -> tuple[byt
                 if compressed:
                     return compressed, "parrot_voice.ogg", "audio/ogg"
             except Exception:
+                log.debug("Кодек %s недоступний, пробую наступний", codec_name, exc_info=True)
                 continue
 
+    if HAS_PYAV:
+        log.warning("Стиснення OGG не вдалося — надсилаю WAV (файл буде в кілька разів більший)")
     wav_buffer = io.BytesIO()
     with wave.open(wav_buffer, "wb") as wf:
         wf.setnchannels(1)
@@ -91,14 +141,22 @@ def encode_compressed_audio(audio_np: np.ndarray, sample_rate: int) -> tuple[byt
 
 def play_beep(freq_hz: int, duration_ms: int = 120, volume: float = 0.25):
     """Генерує чистий звуковий сигнал у навушники без зовнішніх аудіофайлів."""
-    sample_rate = 44100
-    t = np.linspace(0, duration_ms / 1000.0, int(sample_rate * duration_ms / 1000.0), False)
-    wave_data = np.sin(freq_hz * 2 * np.pi * t) * volume
-    fade = np.linspace(1.0, 0.0, len(wave_data))
-    audio = np.int16(wave_data * fade * 32767)
-    stereo = np.column_stack((audio, audio))
-    sound = pygame.sndarray.make_sound(stereo)
-    sound.play()
+    try:
+        sample_rate = 44100
+        t = np.linspace(0, duration_ms / 1000.0, int(sample_rate * duration_ms / 1000.0), False)
+        wave_data = np.sin(freq_hz * 2 * np.pi * t) * volume
+        fade = np.linspace(1.0, 0.0, len(wave_data))
+        audio = np.int16(wave_data * fade * 32767)
+        stereo = np.column_stack((audio, audio))
+        sound = pygame.sndarray.make_sound(stereo)
+        sound.play()
+    except Exception:
+        # Звук — лише індикатор; якщо аудіо недоступне, запис має працювати далі.
+        log.exception("Не вдалося відтворити сигнал %s Гц", freq_hz)
+
+
+DISCORD_TITLE_RE = re.compile(r"#([^|]+?)\s*\|\s*(.+)$")
+DISCORD_SUFFIX_RE = re.compile(r"\s*[-—–]\s*Discord\s*$", re.IGNORECASE)
 
 
 def get_active_discord_location() -> tuple[Optional[str], Optional[str]]:
@@ -107,14 +165,21 @@ def get_active_discord_location() -> tuple[Optional[str], Optional[str]]:
     '#channel | Server Name - Discord' -> (guild_name, channel_name)
     """
     for title in gw.getAllTitles():
-        if "Discord" in title and "#" in title and "|" in title:
-            cleaned = re.sub(r"\s*[-—–]\s*Discord\s*$", "", title, flags=re.IGNORECASE).strip()
-            match = re.search(r"#([^\s|]+)\s*\|\s*(.+)$", cleaned)
-            if match:
-                channel_name = match.group(1).strip()
-                guild_name = match.group(2).strip()
+        if "discord" not in title.lower() or "#" not in title or "|" not in title:
+            continue
+        cleaned = DISCORD_SUFFIX_RE.sub("", title).strip()
+        match = DISCORD_TITLE_RE.search(cleaned)
+        if match:
+            channel_name = match.group(1).strip()
+            guild_name = match.group(2).strip()
+            if channel_name and guild_name:
                 return guild_name, channel_name
     return None, None
+
+
+def as_text(value) -> str:
+    """Безпечно приводить значення з події сервера до рядка (None -> '')."""
+    return value.strip() if isinstance(value, str) else ""
 
 
 def normalize_key_name(key) -> str:
@@ -128,7 +193,10 @@ def normalize_key_name(key) -> str:
 
 class ParrotClientApp:
     def __init__(self):
-        pygame.mixer.init(frequency=44100, size=-16, channels=2)
+        try:
+            pygame.mixer.init(frequency=44100, size=-16, channels=2)
+        except Exception:
+            log.exception("Не вдалося ініціалізувати аудіо — сигнали та відтворення можуть не працювати")
         self.config = load_config()
 
         self.is_recording = False
@@ -148,24 +216,44 @@ class ParrotClientApp:
         self.start_hotkey_listener()
         threading.Thread(target=self.playback_worker, daemon=True).start()
         threading.Thread(target=self.ws_listener_worker, daemon=True).start()
+        threading.Thread(target=self.hotkey_watchdog, daemon=True).start()
 
     def start_hotkey_listener(self):
         if self.kb_listener:
-            self.kb_listener.stop()
+            try:
+                self.kb_listener.stop()
+            except Exception:
+                log.exception("Не вдалося зупинити старий лістенер клавіатури")
 
         def on_press(key):
-            pressed = normalize_key_name(key)
-            rec_key = self.config.get("record_hotkey", "pause").lower()
-            cancel_key = self.config.get("cancel_hotkey", "esc").lower()
+            # Будь-який необроблений виняток тут назавжди вбиває лістенер pynput,
+            # після чого гарячі клавіші перестають працювати без жодного повідомлення.
+            try:
+                pressed = normalize_key_name(key)
+                rec_key = as_text(self.config.get("record_hotkey")).lower() or "f9"
+                cancel_key = as_text(self.config.get("cancel_hotkey")).lower() or "esc"
 
-            if pressed == rec_key:
-                self.toggle_recording()
-            elif pressed == cancel_key:
-                self.cancel_recording()
+                if pressed == rec_key:
+                    self.toggle_recording()
+                elif pressed == cancel_key:
+                    self.cancel_recording()
+            except Exception:
+                log.exception("Помилка обробки гарячої клавіші")
 
         self.kb_listener = pynput_kb.Listener(on_press=on_press)
         self.kb_listener.daemon = True
         self.kb_listener.start()
+
+    def hotkey_watchdog(self):
+        """Перезапускає лістенер клавіатури, якщо той несподівано завершився."""
+        while True:
+            time.sleep(10)
+            try:
+                if self.kb_listener is None or not self.kb_listener.is_alive():
+                    log.warning("Лістенер гарячих клавіш не працює — перезапускаю")
+                    self.start_hotkey_listener()
+            except Exception:
+                log.exception("Не вдалося перезапустити лістенер клавіатури")
 
     def toggle_recording(self):
         if not self.is_recording:
@@ -178,6 +266,7 @@ class ParrotClientApp:
 
         # Сувора перевірка: якщо відкритий не текстовий канал сервера — не пишемо і видаємо сигнал помилки
         if not guild_name or not channel_name:
+            log.info("Запис не розпочато: не знайдено відкритий текстовий канал Discord")
             play_beep(220, 200)
             return
 
@@ -189,27 +278,53 @@ class ParrotClientApp:
         play_beep(880, 90)
         threading.Timer(0.11, lambda: play_beep(1174, 110)).start()
 
-        def audio_callback(indata, frames, time_info, status):
-            if self.is_recording:
-                self.recorded_frames.append(indata.copy())
+        # Мікрофон відкриваємо ПІСЛЯ сигналів, інакше біп записується в голосове повідомлення.
+        timer = threading.Timer(0.24, self._open_input_stream)
+        timer.daemon = True
+        timer.start()
 
-        self.stream = sd.InputStream(
-            samplerate=self.sample_rate,
-            channels=1,
-            dtype="int16",
-            callback=audio_callback,
-        )
-        self.stream.start()
+    def _open_input_stream(self):
+        if not self.is_recording:
+            return
+        try:
+            self.stream = sd.InputStream(
+                samplerate=self.sample_rate,
+                channels=1,
+                dtype="int16",
+                callback=self._audio_callback,
+            )
+            self.stream.start()
+            # Якщо запис скасували, поки відкривався мікрофон — одразу закриваємо.
+            if not self.is_recording:
+                self._close_stream()
+        except Exception:
+            self.stream = None
+            self.is_recording = False
+            log.exception("Не вдалося відкрити мікрофон")
+            play_beep(220, 250)
+
+    def _audio_callback(self, indata, frames, time_info, status):
+        if status:
+            log.debug("Статус аудіовходу: %s", status)
+        if self.is_recording:
+            self.recorded_frames.append(indata.copy())
+
+    def _close_stream(self):
+        if not self.stream:
+            return
+        try:
+            self.stream.stop()
+            self.stream.close()
+        except Exception:
+            log.exception("Не вдалося закрити мікрофон")
+        self.stream = None
 
     def cancel_recording(self):
         if not self.is_recording:
             return
 
         self.is_recording = False
-        if self.stream:
-            self.stream.stop()
-            self.stream.close()
-            self.stream = None
+        self._close_stream()
         self.recorded_frames = []
 
         play_beep(440, 100)
@@ -217,14 +332,12 @@ class ParrotClientApp:
 
     def stop_and_send_recording(self):
         self.is_recording = False
-        if self.stream:
-            self.stream.stop()
-            self.stream.close()
-            self.stream = None
+        self._close_stream()
 
         play_beep(784, 130)
 
         if not self.recorded_frames or not self.target_guild or not self.target_channel:
+            log.info("Запис порожній — нічого не відправляю")
             return
 
         audio_np = np.concatenate(self.recorded_frames, axis=0)
@@ -256,43 +369,80 @@ class ParrotClientApp:
             }
             resp = requests.post(url, data=data, files=files, timeout=45)
             if resp.status_code != 200:
-                print(f"[Upload Error] {resp.status_code}: {resp.text}")
+                log.error("Аплоад відхилено (%s): %s", resp.status_code, resp.text[:500])
                 play_beep(220, 250)
-        except Exception as e:
-            print(f"[Upload Exception] {e}")
+        except Exception:
+            log.exception("Не вдалося відправити аудіо на %s", url)
             play_beep(220, 250)
+
+    @staticmethod
+    def _parse_ws_event(raw) -> Optional[dict]:
+        try:
+            event = json.loads(raw)
+        except (TypeError, ValueError):
+            log.warning("WS: некоректна подія (не JSON): %r", raw)
+            return None
+        return event if isinstance(event, dict) else None
 
     def ws_listener_worker(self):
         while True:
-            ws_base = (
-                self.config["server_url"]
-                .rstrip("/")
-                .replace("https://", "wss://")
-                .replace("http://", "ws://")
-            )
-            user_q = quote(self.config.get("username", "").strip().lstrip("@"))
-            ws_url = f"{ws_base}/ws?username={user_q}"
+            ws = None
             try:
+                ws_base = (
+                    self.config["server_url"]
+                    .rstrip("/")
+                    .replace("https://", "wss://")
+                    .replace("http://", "ws://")
+                )
+                user_q = quote(as_text(self.config.get("username")).lstrip("@"))
+                ws_url = f"{ws_base}/ws?username={user_q}"
+
                 ws = websocket.WebSocket()
                 ws.connect(ws_url, timeout=20)
+                # timeout на recv не означає розрив: тиша — це нормально,
+                # тому на таймауті надсилаємо ping, а не перепідключаємось.
+                ws.settimeout(30)
                 self.active_ws = ws
+                log.info("WS підключено: %s", ws_url)
+
                 while True:
-                    raw = ws.recv()
+                    try:
+                        raw = ws.recv()
+                    except websocket.WebSocketTimeoutException:
+                        ws.ping()
+                        continue
                     if not raw:
+                        log.info("WS закрито сервером")
                         break
-                    event = json.loads(raw)
+                    event = self._parse_ws_event(raw)
+                    if not event:
+                        continue
                     ev_type = event.get("type")
                     if ev_type == "new_audio":
                         self.handle_incoming_audio(event)
                     elif ev_type == "manual_play":
+                        audio_url = event.get("audio_url")
+                        if not isinstance(audio_url, str) or not audio_url:
+                            log.warning("manual_play без audio_url — пропускаю")
+                            continue
                         with self.playback_lock:
                             self.playback_queue.insert(0, {
-                                "audio_url": event["audio_url"],
+                                "audio_url": audio_url,
                                 "manual": True,
                             })
-            except Exception:
+            except Exception as exc:
+                log.warning("WS: помилка з'єднання (%s) — повтор через 4 с", exc)
+                log.debug("Деталі помилки WS", exc_info=True)
+            finally:
                 self.active_ws = None
-                time.sleep(4)
+                if ws is not None:
+                    try:
+                        ws.close()
+                    except Exception:
+                        log.debug("Не вдалося коректно закрити WS", exc_info=True)
+            # Пауза перед перепідключенням для будь-якого варіанту завершення,
+            # інакше при миттєвому закритті сервером буде tight-loop.
+            time.sleep(4)
 
     def handle_incoming_audio(self, event: dict):
         if not self.config.get("auto_play_chat", True):
@@ -303,19 +453,19 @@ class ParrotClientApp:
             return
 
         if (
-            event.get("guild_name", "").strip().lower() != active_guild.lower()
-            or event.get("channel_name", "").strip().lower() != active_ch.lower()
+            as_text(event.get("guild_name")).lower() != active_guild.lower()
+            or as_text(event.get("channel_name")).lower() != active_ch.lower()
         ):
             return
 
-        author_clean = event.get("clean_author") or event.get("author", "")
-        ev_username = event.get("author_username", "").strip().lower()
-        my_user = self.config.get("username", "").strip().lstrip("@").lower()
+        author_clean = as_text(event.get("clean_author")) or as_text(event.get("author"))
+        ev_username = as_text(event.get("author_username")).lower()
+        my_user = as_text(self.config.get("username")).lstrip("@").lower()
         if (
             self.config.get("ignore_own_messages", True)
             and (
                 ev_username == my_user
-                or event.get("author", "").lower() == my_user
+                or as_text(event.get("author")).lower() == my_user
                 or author_clean.lower() == my_user
             )
         ):
@@ -326,15 +476,17 @@ class ParrotClientApp:
 
     def _play_url_blocking(self, url: str, allow_interrupt_on_mute: bool = True):
         resp = requests.get(url, timeout=25)
-        if resp.status_code == 200:
-            audio_stream = io.BytesIO(resp.content)
-            pygame.mixer.music.load(audio_stream)
-            pygame.mixer.music.play()
-            while pygame.mixer.music.get_busy():
-                if allow_interrupt_on_mute and not self.config.get("auto_play_chat", True):
-                    pygame.mixer.music.stop()
-                    break
-                time.sleep(0.08)
+        if resp.status_code != 200:
+            log.warning("Не вдалося завантажити аудіо %s: HTTP %s", url, resp.status_code)
+            return
+        audio_stream = io.BytesIO(resp.content)
+        pygame.mixer.music.load(audio_stream)
+        pygame.mixer.music.play()
+        while pygame.mixer.music.get_busy():
+            if allow_interrupt_on_mute and not self.config.get("auto_play_chat", True):
+                pygame.mixer.music.stop()
+                break
+            time.sleep(0.08)
 
     def playback_worker(self):
         while True:
@@ -351,17 +503,23 @@ class ParrotClientApp:
                 time.sleep(0.15)
 
             try:
-                if item.get("manual"):
-                    self._play_url_blocking(item["audio_url"], allow_interrupt_on_mute=False)
+                audio_url = item.get("audio_url")
+                if not isinstance(audio_url, str) or not audio_url:
+                    log.warning("Пропускаю подію без audio_url")
                     continue
 
-                author_id = item.get("clean_author") or item.get("author", "")
+                if item.get("manual"):
+                    self._play_url_blocking(audio_url, allow_interrupt_on_mute=False)
+                    continue
+
+                author_id = as_text(item.get("clean_author")) or as_text(item.get("author"))
                 author_tts_url = item.get("author_tts_url")
                 is_already_named = item.get("is_voice_original", False)
                 now = time.monotonic()
 
                 need_announce_author = (
                     not is_already_named
+                    and isinstance(author_tts_url, str)
                     and author_tts_url
                     and (
                         author_id != self.last_spoken_author
@@ -372,12 +530,12 @@ class ParrotClientApp:
                 if need_announce_author:
                     self._play_url_blocking(author_tts_url, allow_interrupt_on_mute=True)
 
-                self._play_url_blocking(item["audio_url"], allow_interrupt_on_mute=True)
+                self._play_url_blocking(audio_url, allow_interrupt_on_mute=True)
                 self.last_spoken_author = author_id
                 self.last_spoken_time = time.monotonic()
 
-            except Exception as e:
-                print(f"[Playback Error] {e}")
+            except Exception:
+                log.exception("Помилка відтворення")
 
     def open_settings_window(self):
         win = tk.Tk()
@@ -414,15 +572,22 @@ class ParrotClientApp:
         def on_save():
             self.config["server_url"] = server_var.get().strip()
             self.config["username"] = user_var.get().strip().lstrip("@")
-            self.config["record_hotkey"] = rec_var.get().strip().lower()
-            self.config["cancel_hotkey"] = cancel_var.get().strip().lower()
+            self.config["record_hotkey"] = rec_var.get().strip().lower() or "f9"
+            self.config["cancel_hotkey"] = cancel_var.get().strip().lower() or "esc"
             self.config["auto_play_chat"] = autoplay_var.get()
-            save_config(self.config)
+
+            if not save_config(self.config):
+                messagebox.showerror("Parrot", f"Не вдалося зберегти налаштування:\n{CONFIG_FILE}")
+                return
+
+            # Закриваємо WS, щоб воркер перепідключився вже з новими URL/ніком.
             if self.active_ws:
                 try:
-                    self.active_ws.send(json.dumps({"username": self.config["username"]}))
+                    self.active_ws.close()
                 except Exception:
-                    pass
+                    log.debug("Не вдалося закрити WS для перепідключення", exc_info=True)
+
+            log.info("Налаштування збережено: %s", CONFIG_FILE)
             messagebox.showinfo("Parrot", "Settings saved!")
             win.destroy()
 
@@ -437,6 +602,7 @@ class ParrotClientApp:
         def toggle_autoplay(icon, item):
             self.config["auto_play_chat"] = not self.config["auto_play_chat"]
             save_config(self.config)
+            icon.update_menu()
 
         menu = pystray.Menu(
             pystray.MenuItem(
@@ -453,12 +619,18 @@ class ParrotClientApp:
 
         icon = pystray.Icon("Parrot", img, "Parrot Voice Client", menu)
         mode_info = "OGG Opus стиснення" if HAS_PYAV else "WAV 16kHz"
-        print(f"[Parrot Client] Клієнт запущено в системному треї ({mode_info})!")
+        log.info("Клієнт запущено в системному треї (%s)", mode_info)
         if self.config["username"] == "YourDiscordNick":
             threading.Thread(target=self.open_settings_window, daemon=True).start()
         icon.run()
 
 
 if __name__ == "__main__":
-    app = ParrotClientApp()
-    app.run_tray()
+    setup_logging()
+    log.info("Parrot Voice Client запускається")
+    try:
+        app = ParrotClientApp()
+        app.run_tray()
+    except Exception:
+        log.exception("Критична помилка під час запуску")
+        raise
