@@ -1,0 +1,25 @@
+build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Build macOS App
+        run: |
+          pyinstaller --noconfirm --windowed --name "ParrotClient" parrot_client.py
+          cd dist && zip -r ParrotClient-macOS.zip ParrotClient.app
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ParrotClient-macOS
+          path: dist/ParrotClient-macOS.zip
