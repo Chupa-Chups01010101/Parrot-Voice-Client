@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -14,7 +15,6 @@ import wave
 
 import numpy as np
 import pygame
-import pygetwindow as gw
 from pynput import keyboard as pynput_kb
 import pystray
 from PIL import Image, ImageDraw
@@ -22,15 +22,31 @@ import requests
 import sounddevice as sd
 import websocket
 
+IS_MAC = sys.platform == "darwin"
+
+if not IS_MAC:
+    try:
+        import pygetwindow as gw
+    except ImportError:
+        gw = None
+else:
+    gw = None
+
 try:
     import av
     HAS_PYAV = True
 except ImportError:
     HAS_PYAV = False
 
-CONFIG_DIR = os.path.join(
-    os.environ.get("APPDATA") or os.path.expanduser("~"), "ParrotVoice"
-)
+if IS_MAC:
+    CONFIG_DIR = os.path.join(
+        os.path.expanduser("~"), "Library", "Application Support", "ParrotVoice"
+    )
+else:
+    CONFIG_DIR = os.path.join(
+        os.environ.get("APPDATA") or os.path.expanduser("~"), "ParrotVoice"
+    )
+
 CONFIG_FILE = os.path.join(CONFIG_DIR, "parrot_config.json")
 LOG_FILE = os.path.join(CONFIG_DIR, "parrot.log")
 LEGACY_CONFIG_FILE = "parrot_config.json"
@@ -60,9 +76,9 @@ def setup_logging() -> None:
 
 DEFAULT_CONFIG = {
     "server_url": "http://127.0.0.1:8765",
-    "user_key": "",                # Особистий ключ, отриманий командою /key у Discord
-    "record_hotkey": "f9",         # Клавіша старт/стоп за замовчуванням (f9, pause, f10 тощо)
-    "cancel_hotkey": "esc",        # Скасування/перезапис під час активного запису
+    "user_key": "",
+    "record_hotkey": "f8" if IS_MAC else "f9",
+    "cancel_hotkey": "esc",
     "auto_play_chat": True,
     "ignore_own_messages": True,
 }
@@ -127,7 +143,7 @@ def encode_compressed_audio(audio_np: np.ndarray, sample_rate: int) -> tuple[byt
                 continue
 
     if HAS_PYAV:
-        log.warning("Стиснення OGG не вдалося — надсилаю WAV (файл буде в кілька разів більший)")
+        log.warning("Стиснення OGG не вдалося — надсилаю WAV")
     wav_buffer = io.BytesIO()
     with wave.open(wav_buffer, "wb") as wf:
         wf.setnchannels(1)
@@ -156,13 +172,46 @@ DISCORD_TITLE_RE = re.compile(r"#([^|]+?)\s*\|\s*(.+)$")
 DISCORD_SUFFIX_RE = re.compile(r"\s*[-—–]\s*Discord\s*$", re.IGNORECASE)
 
 
+def _get_window_titles() -> list[str]:
+    if IS_MAC:
+        script = (
+            'tell application "System Events"\n'
+            '  if exists (process "Discord") then\n'
+            '    return name of every window of process "Discord"\n'
+            '  end if\n'
+            'end tell\n'
+            'return ""'
+        )
+        try:
+            res = subprocess.run(
+                ["osascript", "-e", script],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                return [t.strip() for t in res.stdout.split(",") if t.strip()]
+        except Exception:
+            log.debug("Не вдалося отримати заголовок вікна Discord через osascript", exc_info=True)
+        return []
+
+    if gw is not None:
+        try:
+            return gw.getAllTitles()
+        except Exception:
+            log.debug("Не вдалося отримати список вікон Windows", exc_info=True)
+    return []
+
+
 def get_active_discord_location() -> tuple[Optional[str], Optional[str]]:
     """
     Зчитує назву відкритого сервера та каналу із заголовка вікна Discord:
     '#channel | Server Name - Discord' -> (guild_name, channel_name)
     """
-    for title in gw.getAllTitles():
-        if "discord" not in title.lower() or "#" not in title or "|" not in title:
+    for title in _get_window_titles():
+        if "#" not in title or "|" not in title:
+            continue
+        if not IS_MAC and "discord" not in title.lower():
             continue
         cleaned = DISCORD_SUFFIX_RE.sub("", title).strip()
         match = DISCORD_TITLE_RE.search(cleaned)
@@ -175,12 +224,10 @@ def get_active_discord_location() -> tuple[Optional[str], Optional[str]]:
 
 
 def as_text(value) -> str:
-    """Безпечно приводить значення з події сервера до рядка (None -> '')."""
     return value.strip() if isinstance(value, str) else ""
 
 
 def normalize_key_name(key) -> str:
-    """Перетворює натиснуту клавішу pynput на простий рядок ('pause', 'esc', 'f9', 'a' тощо)."""
     if hasattr(key, "name") and key.name:
         return key.name.lower()
     if hasattr(key, "char") and key.char:
@@ -210,7 +257,6 @@ class ParrotClientApp:
         self.kb_listener: Optional[pynput_kb.Listener] = None
         self.active_ws = None
 
-        # Заповнюється сервером після успішної авторизації за user_key
         self.verified_user_id: str = ""
         self.verified_username: str = ""
 
@@ -229,7 +275,8 @@ class ParrotClientApp:
         def on_press(key):
             try:
                 pressed = normalize_key_name(key)
-                rec_key = as_text(self.config.get("record_hotkey")).lower() or "f9"
+                default_rec = "f8" if IS_MAC else "f9"
+                rec_key = as_text(self.config.get("record_hotkey")).lower() or default_rec
                 cancel_key = as_text(self.config.get("cancel_hotkey")).lower() or "esc"
 
                 if pressed == rec_key:
@@ -244,7 +291,6 @@ class ParrotClientApp:
         self.kb_listener.start()
 
     def hotkey_watchdog(self):
-        """Перезапускає лістенер клавіатури, якщо той несподівано завершився."""
         while True:
             time.sleep(10)
             try:
@@ -552,8 +598,14 @@ class ParrotClientApp:
     def open_settings_window(self):
         win = tk.Tk()
         win.title("Parrot Voice Client — Settings")
-        win.geometry("430x330")
+        win.geometry("440x340")
         win.resizable(False, False)
+
+        # Підтримка Cmd+V / Cmd+C / Cmd+A у вікні Tkinter на macOS
+        if IS_MAC:
+            win.bind_class("TEntry", "<Command-v>", lambda e: e.widget.event_generate("<<Paste>>"))
+            win.bind_class("TEntry", "<Command-c>", lambda e: e.widget.event_generate("<<Copy>>"))
+            win.bind_class("TEntry", "<Command-a>", lambda e: e.widget.select_range(0, "end"))
 
         pad = {"padx": 12, "pady": 6}
 
@@ -568,8 +620,9 @@ class ParrotClientApp:
         keys_frame = ttk.Frame(win)
         keys_frame.pack(fill="x", **pad)
 
+        default_rec = "f8" if IS_MAC else "f9"
         ttk.Label(keys_frame, text="Record Start/Stop Key:").grid(row=0, column=0, sticky="w")
-        rec_var = tk.StringVar(value=self.config["record_hotkey"])
+        rec_var = tk.StringVar(value=self.config.get("record_hotkey", default_rec))
         ttk.Entry(keys_frame, textvariable=rec_var, width=16).grid(row=0, column=1, padx=8)
 
         ttk.Label(keys_frame, text="Cancel / Re-record Key:").grid(row=1, column=0, sticky="w", pady=4)
@@ -592,7 +645,7 @@ class ParrotClientApp:
 
             self.config["server_url"] = server_var.get().strip()
             self.config["user_key"] = new_key
-            self.config["record_hotkey"] = rec_var.get().strip().lower() or "f9"
+            self.config["record_hotkey"] = rec_var.get().strip().lower() or default_rec
             self.config["cancel_hotkey"] = cancel_var.get().strip().lower() or "esc"
             self.config["auto_play_chat"] = autoplay_var.get()
             self.config.pop("username", None)
@@ -641,7 +694,7 @@ class ParrotClientApp:
 
         icon = pystray.Icon("Parrot", img, "Parrot Voice Client", menu)
         mode_info = "OGG Opus стиснення" if HAS_PYAV else "WAV 16kHz"
-        log.info("Клієнт запущено в системному треї (%s)", mode_info)
+        log.info("Клієнт запущено (%s)", mode_info)
         if not as_text(self.config.get("user_key")):
             threading.Thread(target=self.open_settings_window, daemon=True).start()
         icon.run()
@@ -649,7 +702,7 @@ class ParrotClientApp:
 
 if __name__ == "__main__":
     setup_logging()
-    log.info("Parrot Voice Client запускається")
+    log.info("Parrot Voice Client запускається (platform=%s)", sys.platform)
     try:
         app = ParrotClientApp()
         app.run_tray()
